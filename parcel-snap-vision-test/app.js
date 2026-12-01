@@ -15,6 +15,7 @@ let businessSetupLocations=[];
 let businessSetupPreviewMode=false;
 let businessSetupPrepay=false;
 let intakeReadToken=0;
+let intakeTrackingConflictToken=0;
 let autoReceivedToken=0;
 let receiveInFlight=false;
 let intakePackageId=null;
@@ -260,12 +261,32 @@ function bestCustomerFromText(text){
   return clear?best:null;
 }
 
+function trackingCandidates(text){
+  const raw=String(text||"").toUpperCase().replace(/\r/g,"");
+  const values=new Set();
+  // Only literal, carrier-shaped candidates; never repair or pad OCR digits.
+  for(const m of raw.matchAll(/(?:^|[^A-Z0-9])(1Z[A-Z0-9]{16}|TBA\d{12})(?![A-Z0-9])/g))values.add(m[1]);
+  // USPS numeric readings require an explicit heading, on the same or next row.
+  for(const m of raw.matchAll(/(?:^|\n)[ \t]*(?:USPS[ \t]+)?(?:TRACKING(?:[ \t]+(?:NUMBER|NO\.?|CODE|#))?)[ \t]*[:#]?[ \t]*(?:\n[ \t]*)?((?:\d[ \t]*){20,22})(?=[ \t]*(?:\n|$))/g)){
+    const v=m[1].replace(/[ \t]/g,"");
+    if(/^(?:9[2345])\d{18}(?:\d{2})?$/.test(v))values.add(v);
+  }
+  return [...values];
+}
+
 function guessTracking(text){
-  const raw=String(text||"");
-  const anchored=raw.match(/PACKAGE\s+TRACKING\s+CODE[\s\S]{0,120}?([A-Z0-9][A-Z0-9-]{7,40})/i);
-  if(anchored?.[1])return anchored[1];
-  const tokens=raw.match(/[A-Z0-9][A-Z0-9-]{8,35}/gi)||[];
-  return tokens.find(t=>!/^(ADDRESS|PACKAGE|CUSTOMER|TRACKING|ELECTRONIC|REFERENCE)$/i.test(t))||"";
+  const candidates=trackingCandidates(text);
+  return candidates.length===1?candidates[0]:"";
+}
+
+function reconcileTracking(text,barcodeValues=[]){
+  const printed=trackingCandidates(text);
+  // An arbitrary QR payload or product barcode is not a parcel identifier.
+  const decoded=[...new Set((Array.isArray(barcodeValues)?barcodeValues:[barcodeValues])
+    .map(v=>String(v||"").trim().toUpperCase())
+    .filter(v=>/^(?:1Z[A-Z0-9]{16}|TBA\d{12})$/.test(v)||printed.includes(v)))];
+  const all=[...new Set([...printed,...decoded])];
+  return {tracking:all.length===1?all[0]:"",conflict:all.length>1};
 }
 
 function guessCarrier(text){
@@ -834,13 +855,13 @@ async function enhanceForReading(source){
 }
 
 async function detectBarcode(source){
-  if(!("BarcodeDetector" in window))return "";
+  if(!("BarcodeDetector" in window))return [];
   try{
     const target=typeof source==="string" ? await loadImage(source) : source;
     const detector=new BarcodeDetector({formats:["qr_code","code_128","code_39","ean_13","ean_8","upc_a","upc_e","itf","codabar"]});
     const codes=await detector.detect(target);
-    return (codes||[]).map(x=>String(x.rawValue||"").trim()).find(v=>v.length>=6&&v.length<=80)||"";
-  }catch{return ""}
+    return (codes||[]).map(x=>String(x.rawValue||"").trim()).filter(v=>v.length>=6&&v.length<=80);
+  }catch{return []}
 }
 
 function showInlineCustomer(candidate=""){
@@ -924,7 +945,7 @@ function applyRecoveredCustomer(recovered,combined){
   $("receiveCustomer").value=recovered.customer.id;
   hideInlineCustomer();
 
-  if(!$("receiveTracking").value){
+  if(!$("receiveTracking").value&&intakeTrackingConflictToken!==intakeReadToken){
     const recoveredTracking=guessTracking(combined);
     if(recoveredTracking)$("receiveTracking").value=recoveredTracking;
   }
@@ -1050,7 +1071,7 @@ async function readPackagePhoto(source,options={}){
     };
   }
 
-  let tracking=await barcodePromise;
+  const barcodeValues=await barcodePromise;
   if(token!==intakeReadToken){
     return {
       superseded:true,
@@ -1063,7 +1084,9 @@ async function readPackagePhoto(source,options={}){
   }
 
   const decision=decideCustomer(merged);
-  if(!tracking)tracking=guessTracking(merged);
+  const trackingResult=reconcileTracking(merged,barcodeValues);
+  const tracking=trackingResult.tracking;
+  if(trackingResult.conflict)intakeTrackingConflictToken=token;
 
   intakeOcrText=merged;
   intakeOcrName=decision.customer?.name||extractNameCandidate(merged)||"";
@@ -1115,6 +1138,7 @@ async function readPackagePhoto(source,options={}){
   }
 
   renderLabelReadout();
+  if(trackingResult.conflict)$("processingDetail").textContent+=" · Conflicting tracking — verify manually";
   if(Number(elapsed)>=1)$("processingDetail").textContent+=" · 1-second target not met";
 
   return {
@@ -1149,20 +1173,11 @@ function renderLabelReadout(){
 }
 
 async function autoReceiveMatchedPhoto(local,vision){
-  const token=local?.read_token;
-  if(!token||token!==intakeReadToken||autoReceivedToken===token||receiveInFlight)return;
-  const customer=(workspace?.customers||[]).find(c=>c.id===$("receiveCustomer").value);
-  renderLabelReadout();
-  if(!customer?.email){$("receiveResult").textContent="Email not listed";return;}
-  // Only strong identities may trigger an unattended customer email.
-  const exactLocal=local?.match?.customer?.id===customer.id&&local.match.score>=.97;
-  const safeVision=vision&&!vision.needs_review&&Number(vision.confidence)>=.90&&
-    decideCustomer([vision.recipient_name,vision.recipient_business].filter(Boolean).join("\n")).customer?.id===customer.id;
-  if(!exactLocal&&!safeVision){$("receiveResult").textContent="Confirm customer before sending";return;}
-  if(vision&&vision.needs_review){$("receiveResult").textContent="Confirm customer before sending";return;}
-  if(!$("receiveOrigin").value){$("receiveResult").textContent="Choose the receiving warehouse";return;}
-  autoReceivedToken=token; // Do not retry uncertain saves or mail automatically.
-  await receivePackage();
+  // This historical vision test surface is review-only: reading is not consent to send.
+  if(local?.read_token===intakeReadToken){
+    renderLabelReadout();
+    $("receiveResult").textContent="Review customer and tracking before manually saving";
+  }
 }
 
 function setMode(mode){
@@ -1953,8 +1968,8 @@ async function analyzeTransferImage(dataUrl){
   const barcodePromise=detectBarcode(dataUrl);
 
   let merged=await fastOcrRecognize(dataUrl);
-  let tracking=await barcodePromise;
-  if(!tracking)tracking=guessTracking(merged);
+  const barcodeValues=await barcodePromise;
+  let tracking=reconcileTracking(merged,barcodeValues).tracking;
 
   let m=window.ParcelSnapKnownMatcher
     ? window.ParcelSnapKnownMatcher.matchDirectory(workspace?.customers||[],merged)
@@ -1964,7 +1979,7 @@ async function analyzeTransferImage(dataUrl){
     const enhanced=await enhanceForReading(dataUrl);
     const recovery=await fastOcrRecognize(enhanced);
     if(recovery)merged+="\n"+recovery;
-    if(!tracking)tracking=guessTracking(merged);
+    tracking=reconcileTracking(merged,barcodeValues).tracking;
     m=window.ParcelSnapKnownMatcher
       ? window.ParcelSnapKnownMatcher.matchDirectory(workspace?.customers||[],merged)
       : {status:"NO_MATCH",customer:null};
