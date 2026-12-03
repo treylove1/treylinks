@@ -40,7 +40,9 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $env:IPFS_PATH = Join-Path $env:RUNNER_TEMP "kubo-test-repo"
+          $repoPath = Join-Path $env:RUNNER_TEMP "kubo-test-repo"
+          "IPFS_PATH=$repoPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $env:IPFS_PATH = $repoPath
           & $env:KUBO_EXE init --profile=server --empty-repo
           if ($LASTEXITCODE -ne 0) { throw "Kubo init failed" }
           & $env:KUBO_EXE bootstrap list
