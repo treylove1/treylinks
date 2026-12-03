@@ -1,0 +1,101 @@
+name: Kubo Windows peer connectivity smoke test
+
+on:
+  push:
+    branches:
+      - hosting-kubo-windows-smoke
+    paths:
+      - .github/workflows/kubo-windows-peer-smoke.yml
+
+permissions:
+  contents: read
+
+jobs:
+  kubo-peer-check:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - name: Download and verify official Kubo Windows archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $archive = Join-Path $env:RUNNER_TEMP "kubo_v0.43.2_windows-amd64.zip"
+          $url = "https://dist.ipfs.tech/kubo/v0.43.2/kubo_v0.43.2_windows-amd64.zip"
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          $expected = "febadad25f817686c9edaffd74d7efea0333f6354fb910d8fc8f1949c4f968ad143a5e146a091c519ecbbd1cdf2b77ca008315419c54810e9acab753db8572e5"
+          $actual = (Get-FileHash -Path $archive -Algorithm SHA512).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "Official Kubo archive SHA-512 mismatch" }
+          $extract = Join-Path $env:RUNNER_TEMP "kubo-extract"
+          Expand-Archive -Path $archive -DestinationPath $extract -Force
+          $exe = Join-Path $extract "kubo\ipfs.exe"
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Verified archive did not contain kubo\ipfs.exe" }
+          $version = & $exe version --number
+          if ($LASTEXITCODE -ne 0 -or $version -ne "0.43.2") { throw "Unexpected Kubo version: $version" }
+          "KUBO_EXE=$exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "KUBO_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "KUBO_SHA512=$actual" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "Official Kubo Windows $version verified; SHA-512: $actual"
+
+      - name: Initialize isolated temporary repository
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:IPFS_PATH = Join-Path $env:RUNNER_TEMP "kubo-test-repo"
+          & $env:KUBO_EXE init --profile=server --empty-repo
+          if ($LASTEXITCODE -ne 0) { throw "Kubo init failed" }
+          & $env:KUBO_EXE bootstrap list
+
+      - name: Start daemon and verify outbound peer connectivity
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $outLog = Join-Path $env:RUNNER_TEMP "kubo-daemon-out.log"
+          $errLog = Join-Path $env:RUNNER_TEMP "kubo-daemon-err.log"
+          $daemon = Start-Process -FilePath $env:KUBO_EXE -ArgumentList @("daemon") -PassThru -WindowStyle Hidden -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+          try {
+            $deadline = [DateTime]::UtcNow.AddMinutes(4)
+            $apiReady = $false
+            while ([DateTime]::UtcNow -lt $deadline) {
+              $daemon.Refresh()
+              if ($daemon.HasExited) { throw "Kubo daemon exited early. $((Get-Content $errLog -Raw -ErrorAction SilentlyContinue))" }
+              & $env:KUBO_EXE id *> $null
+              if ($LASTEXITCODE -eq 0) { $apiReady = $true; break }
+              Start-Sleep -Seconds 2
+            }
+            if (-not $apiReady) { throw "Kubo daemon did not become ready" }
+
+            $deadline = [DateTime]::UtcNow.AddMinutes(4)
+            $peers = @()
+            while ([DateTime]::UtcNow -lt $deadline) {
+              $daemon.Refresh()
+              if ($daemon.HasExited) { throw "Kubo daemon exited while waiting for peers. $((Get-Content $errLog -Raw -ErrorAction SilentlyContinue))" }
+              $peers = @(& $env:KUBO_EXE swarm peers 2>$null | Where-Object { $_ -match "/p2p/" })
+              if ($LASTEXITCODE -ne 0) { throw "ipfs swarm peers failed" }
+              if ($peers.Count -gt 0) { break }
+              Start-Sleep -Seconds 8
+            }
+
+            $peerCount = $peers.Count
+            "KUBO_VERSION=$env:KUBO_VERSION"
+            "WINDOWS_RUNNER=$env:ImageOS / $env:ImageVersion"
+            "CONNECTED_PEER_COUNT=$peerCount"
+            "CONTENT_IMPORTED=false"
+            "CONTENT_ANNOUNCED=false"
+            if ($peerCount -eq 0) {
+              Get-Content $outLog -ErrorAction SilentlyContinue
+              Get-Content $errLog -ErrorAction SilentlyContinue
+              throw "Kubo ran on Windows, but no public peers connected within four minutes"
+            }
+            $peers | Select-Object -First 5
+          }
+          finally {
+            if (-not $daemon.HasExited) {
+              & $env:KUBO_EXE shutdown *> $null
+              $shutdownDeadline = [DateTime]::UtcNow.AddSeconds(15)
+              while (-not $daemon.HasExited -and [DateTime]::UtcNow -lt $shutdownDeadline) {
+                Start-Sleep -Seconds 1
+                $daemon.Refresh()
+              }
+              if (-not $daemon.HasExited) { Stop-Process -Id $daemon.Id -Force }
+            }
+          }
