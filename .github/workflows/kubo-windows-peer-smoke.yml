@@ -15,16 +15,16 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 8
     steps:
-      - name: Download and verify official Kubo Windows archive
+      - name: Download and verify official Kubo GitHub release
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $archive = Join-Path $env:RUNNER_TEMP "kubo_v0.43.2_windows-amd64.zip"
-          $url = "https://dist.ipfs.tech/kubo/v0.43.2/kubo_v0.43.2_windows-amd64.zip"
+          $url = "https://github.com/ipfs/kubo/releases/download/v0.43.2/kubo_v0.43.2_windows-amd64.zip"
           Invoke-WebRequest -Uri $url -OutFile $archive
-          $expected = "febadad25f817686c9edaffd74d7efea0333f6354fb910d8fc8f1949c4f968ad143a5e146a091c519ecbbd1cdf2b77ca008315419c54810e9acab753db8572e5"
-          $actual = (Get-FileHash -Path $archive -Algorithm SHA512).Hash.ToLowerInvariant()
-          if ($actual -ne $expected) { throw "Official Kubo archive SHA-512 mismatch" }
+          $expected = "cca66dedb6bd80d5d6c7ca6b08e574f3a9c74a0f7057f8ddf18f2bb7b073f59f"
+          $actual = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "Official Kubo GitHub release SHA-256 mismatch" }
           $extract = Join-Path $env:RUNNER_TEMP "kubo-extract"
           Expand-Archive -Path $archive -DestinationPath $extract -Force
           $exe = Join-Path $extract "kubo\ipfs.exe"
@@ -33,8 +33,8 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $version -ne "0.43.2") { throw "Unexpected Kubo version: $version" }
           "KUBO_EXE=$exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "KUBO_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "KUBO_SHA512=$actual" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "Official Kubo Windows $version verified; SHA-512: $actual"
+          "KUBO_SHA256=$actual" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "Official Kubo Windows $version verified; SHA-256: $actual"
 
       - name: Initialize isolated temporary repository
         shell: pwsh
