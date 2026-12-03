@@ -51,28 +51,35 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $api = "http://127.0.0.1:5001/api/v0"
           $outLog = Join-Path $env:RUNNER_TEMP "kubo-daemon-out.log"
           $errLog = Join-Path $env:RUNNER_TEMP "kubo-daemon-err.log"
           $daemon = Start-Process -FilePath $env:KUBO_EXE -ArgumentList @("daemon") -PassThru -WindowStyle Hidden -RedirectStandardOutput $outLog -RedirectStandardError $errLog
           try {
-            $deadline = [DateTime]::UtcNow.AddMinutes(4)
-            $apiReady = $false
+            $deadline = [DateTime]::UtcNow.AddMinutes(2)
+            $nodeId = $null
             while ([DateTime]::UtcNow -lt $deadline) {
               $daemon.Refresh()
               if ($daemon.HasExited) { throw "Kubo daemon exited early. $((Get-Content $errLog -Raw -ErrorAction SilentlyContinue))" }
-              & $env:KUBO_EXE id *> $null
-              if ($LASTEXITCODE -eq 0) { $apiReady = $true; break }
+              try {
+                $nodeId = Invoke-RestMethod -Uri "$api/id" -Method Post -TimeoutSec 3
+                if ($nodeId.ID) { break }
+              } catch {}
               Start-Sleep -Seconds 2
             }
-            if (-not $apiReady) { throw "Kubo daemon did not become ready" }
+            if (-not $nodeId.ID) { throw "Kubo API did not become ready" }
 
             $deadline = [DateTime]::UtcNow.AddMinutes(4)
             $peers = @()
             while ([DateTime]::UtcNow -lt $deadline) {
               $daemon.Refresh()
               if ($daemon.HasExited) { throw "Kubo daemon exited while waiting for peers. $((Get-Content $errLog -Raw -ErrorAction SilentlyContinue))" }
-              $peers = @(& $env:KUBO_EXE swarm peers 2>$null | Where-Object { $_ -match "/p2p/" })
-              if ($LASTEXITCODE -ne 0) { throw "ipfs swarm peers failed" }
+              try {
+                $peerResponse = Invoke-RestMethod -Uri "$api/swarm/peers" -Method Post -TimeoutSec 10
+                $peers = @($peerResponse.Peers)
+              } catch {
+                throw "Kubo swarm peers API failed: $($_.Exception.Message)"
+              }
               if ($peers.Count -gt 0) { break }
               Start-Sleep -Seconds 8
             }
@@ -80,6 +87,7 @@ jobs:
             $peerCount = $peers.Count
             "KUBO_VERSION=$env:KUBO_VERSION"
             "WINDOWS_RUNNER=$env:ImageOS / $env:ImageVersion"
+            "PEER_ID=$($nodeId.ID)"
             "CONNECTED_PEER_COUNT=$peerCount"
             "CONTENT_IMPORTED=false"
             "CONTENT_ANNOUNCED=false"
@@ -88,11 +96,11 @@ jobs:
               Get-Content $errLog -ErrorAction SilentlyContinue
               throw "Kubo ran on Windows, but no public peers connected within four minutes"
             }
-            $peers | Select-Object -First 5
+            $peers | Select-Object -First 5 | ForEach-Object { $_.Addr }
           }
           finally {
             if (-not $daemon.HasExited) {
-              & $env:KUBO_EXE shutdown *> $null
+              try { Invoke-RestMethod -Uri "$api/shutdown" -Method Post -TimeoutSec 5 | Out-Null } catch {}
               $shutdownDeadline = [DateTime]::UtcNow.AddSeconds(15)
               while (-not $daemon.HasExited -and [DateTime]::UtcNow -lt $shutdownDeadline) {
                 Start-Sleep -Seconds 1
