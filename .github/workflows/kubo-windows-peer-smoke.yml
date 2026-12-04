@@ -211,16 +211,27 @@ jobs:
 
             # Try ordinary routing-based retrieval first; then a local peer route to
             # isolate data-plane operation from this hosted runner's inbound NAT.
+            function Save-KuboCat([string]$Uri, [string]$Path, [hashtable]$Headers) {
+              $http = [System.Net.Http.HttpClient]::new()
+              try {
+                $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, $Uri)
+                foreach ($key in $Headers.Keys) { [void]$request.Headers.TryAddWithoutValidation([string]$key, [string]$Headers[$key]) }
+                $response = $http.SendAsync($request).GetAwaiter().GetResult()
+                $bytes = $response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+                [IO.File]::WriteAllBytes($Path, $bytes)
+                return [pscustomobject]@{ StatusCode = [int]$response.StatusCode; Hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant() }
+              } finally { $http.Dispose() }
+            }
             $consumerFile = Join-Path $env:RUNNER_TEMP "consumer-retrieved.html"
             $catUrl = "$api2/cat?arg=$cid/index.html"
             $networkFetch = $false
+            $fetchResult = $null
             try {
-              $catResponse = Invoke-WebRequest -Uri $catUrl -Method Post -Headers $headers2 -OutFile $consumerFile -SkipHttpErrorCheck -TimeoutSec 60
-              if ([int]$catResponse.StatusCode -eq 200 -and (Test-Path -LiteralPath $consumerFile)) {
-                $consumerHash = (Get-FileHash -LiteralPath $consumerFile -Algorithm SHA256).Hash.ToLowerInvariant()
-                $networkFetch = ($consumerHash -eq $localHash)
-              }
+              $fetchResult = Save-KuboCat $catUrl $consumerFile $headers2
+              $consumerHash = $fetchResult.Hash
+              $networkFetch = ($fetchResult.StatusCode -eq 200 -and $consumerHash -eq $localHash)
             } catch { "CONSUMER_ROUTED_FETCH_ERROR=$($_.Exception.Message)" }
+            "CONSUMER_ROUTED_FETCH_STATUS=$($fetchResult.StatusCode)"
             "CONSUMER_ROUTED_FETCH_HASH_MATCH=$networkFetch"
 
             if (-not $networkFetch) {
@@ -228,11 +239,11 @@ jobs:
               $escapedPeerAddress = [Uri]::EscapeDataString($localPeerAddress)
               $connectResponse = Invoke-RestMethod -Uri "$api2/swarm/connect?arg=$escapedPeerAddress" -Method Post -Headers $headers2 -TimeoutSec 30
               "CONSUMER_EXPLICIT_PEER_CONNECT=$($connectResponse | ConvertTo-Json -Compress)"
-              $catResponse = Invoke-WebRequest -Uri $catUrl -Method Post -Headers $headers2 -OutFile $consumerFile -SkipHttpErrorCheck -TimeoutSec 60
-              $consumerHash = (Get-FileHash -LiteralPath $consumerFile -Algorithm SHA256).Hash.ToLowerInvariant()
-              $networkFetch = ([int]$catResponse.StatusCode -eq 200 -and $consumerHash -eq $localHash)
+              $fetchResult = Save-KuboCat $catUrl $consumerFile $headers2
+              $consumerHash = $fetchResult.Hash
+              $networkFetch = ($fetchResult.StatusCode -eq 200 -and $consumerHash -eq $localHash)
             }
-            "CONSUMER_FETCH_STATUS=$([int]$catResponse.StatusCode)"
+            "CONSUMER_FETCH_STATUS=$($fetchResult.StatusCode)"
             "CONSUMER_HTML_SHA256=$consumerHash"
             "PRODUCER_HTML_SHA256=$localHash"
             "CONSUMER_MARKER_MATCH=$([IO.File]::ReadAllText($consumerFile).Contains($marker))"
