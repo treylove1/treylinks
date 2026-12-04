@@ -55,6 +55,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $api = "http://127.0.0.1:5001/api/v0"
+          $apiHeaders = @{ Origin = "http://127.0.0.1:5001" }
           $outLog = Join-Path $env:RUNNER_TEMP "kubo-daemon-out.log"
           $errLog = Join-Path $env:RUNNER_TEMP "kubo-daemon-err.log"
           $repoLog = Join-Path $env:IPFS_PATH "logs\events.log"
@@ -66,6 +67,7 @@ jobs:
             "REPO_CONFIG_EXISTS=$(Test-Path -LiteralPath (Join-Path $env:IPFS_PATH 'config') -PathType Leaf)"
             "REPO_LOG_EXISTS=$(Test-Path -LiteralPath $repoLog -PathType Leaf)"
             "API_EXPECTED=$api"
+            "API_ORIGIN=$($apiHeaders.Origin)"
             "PORT_5001_BEFORE:"
             Get-NetTCPConnection -State Listen -LocalPort 5001 -ErrorAction SilentlyContinue | Format-Table -AutoSize | Out-String
             $daemon = Start-Process -FilePath $env:KUBO_EXE -ArgumentList @("daemon") -PassThru -WindowStyle Hidden -RedirectStandardOutput $outLog -RedirectStandardError $errLog
@@ -78,7 +80,7 @@ jobs:
               $daemon.Refresh()
               if ($daemon.HasExited) { break }
               try {
-                $nodeId = Invoke-RestMethod -Uri "$api/id" -Method Post -TimeoutSec 3
+                $nodeId = Invoke-RestMethod -Uri "$api/id" -Method Post -Headers $apiHeaders -TimeoutSec 3
                 if ($nodeId.ID) { break }
               } catch { $lastApiError = $_.Exception.Message }
               Start-Sleep -Seconds 2
@@ -109,7 +111,7 @@ jobs:
             while ([DateTime]::UtcNow -lt $deadline) {
               $daemon.Refresh()
               if ($daemon.HasExited) { throw "Daemon exited while waiting for peers: exit=$($daemon.ExitCode)" }
-              $peerResponse = Invoke-RestMethod -Uri "$api/swarm/peers" -Method Post -TimeoutSec 10
+              $peerResponse = Invoke-RestMethod -Uri "$api/swarm/peers" -Method Post -Headers $apiHeaders -TimeoutSec 10
               $peers = @($peerResponse.Peers)
               if ($peers.Count -gt 0) { break }
               Start-Sleep -Seconds 8
@@ -123,7 +125,7 @@ jobs:
             if ($daemon) {
               $daemon.Refresh()
               if (-not $daemon.HasExited) {
-                try { Invoke-RestMethod -Uri "$api/shutdown" -Method Post -TimeoutSec 5 | Out-Null } catch {}
+                try { Invoke-RestMethod -Uri "$api/shutdown" -Method Post -Headers $apiHeaders -TimeoutSec 5 | Out-Null } catch {}
                 $shutdownDeadline = [DateTime]::UtcNow.AddSeconds(15)
                 while (-not $daemon.HasExited -and [DateTime]::UtcNow -lt $shutdownDeadline) {
                   Start-Sleep -Seconds 1
