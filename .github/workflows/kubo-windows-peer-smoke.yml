@@ -1,6 +1,7 @@
 name: Kubo Windows peer connectivity smoke test
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - hosting-kubo-windows-smoke
@@ -58,7 +59,6 @@ jobs:
           $errLog = Join-Path $env:RUNNER_TEMP "kubo-daemon-err.log"
           $repoLog = Join-Path $env:IPFS_PATH "logs\events.log"
           $daemon = $null
-          $failure = $null
           try {
             "EXPECTED_EXE=$env:KUBO_EXE"
             "EXE_EXISTS=$(Test-Path -LiteralPath $env:KUBO_EXE -PathType Leaf)"
@@ -76,10 +76,7 @@ jobs:
             $lastApiError = ""
             while ([DateTime]::UtcNow -lt $deadline) {
               $daemon.Refresh()
-              if ($daemon.HasExited) {
-                $failure = "Daemon exited early: exit=$($daemon.ExitCode)"
-                break
-              }
+              if ($daemon.HasExited) { break }
               try {
                 $nodeId = Invoke-RestMethod -Uri "$api/id" -Method Post -TimeoutSec 3
                 if ($nodeId.ID) { break }
@@ -122,9 +119,6 @@ jobs:
             "CONTENT_ANNOUNCED=false"
             if ($peers.Count -eq 0) { throw "Kubo daemon/API ran, but no peers connected within four minutes" }
             $peers | Select-Object -First 5 | ForEach-Object { $_.Addr }
-          } catch {
-            $failure = $_.Exception.Message
-            throw
           } finally {
             if ($daemon) {
               $daemon.Refresh()
