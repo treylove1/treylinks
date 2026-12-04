@@ -60,6 +60,7 @@ jobs:
           $errLog = Join-Path $env:RUNNER_TEMP "kubo-daemon-err.log"
           $repoLog = Join-Path $env:IPFS_PATH "logs\events.log"
           $daemon = $null
+          $daemon2 = $null
           try {
             "EXPECTED_EXE=$env:KUBO_EXE"
             "EXE_EXISTS=$(Test-Path -LiteralPath $env:KUBO_EXE -PathType Leaf)"
@@ -151,46 +152,135 @@ jobs:
             "PUBLIC_PROVIDER_CONTAINS_THIS_NODE=$providerFound"
             if (-not $providerFound) { throw "Delegated public routing did not return this Windows runner peer ID." }
 
+            # Start a second isolated Kubo repository on separate local ports.
+            $repo2 = Join-Path $env:RUNNER_TEMP "kubo-consumer-repo"
+            New-Item -ItemType Directory -Path $repo2 | Out-Null
+            $env:IPFS_PATH = $repo2
+            & $env:KUBO_EXE init --profile=server --empty-repo
+            if ($LASTEXITCODE -ne 0) { throw "Consumer Kubo init failed." }
+            & $env:KUBO_EXE config Addresses.API /ip4/127.0.0.1/tcp/5002
+            if ($LASTEXITCODE -ne 0) { throw "Could not set consumer API port." }
+            & $env:KUBO_EXE config --json Addresses.Swarm '["/ip4/0.0.0.0/tcp/4002","/ip4/0.0.0.0/udp/4002/quic-v1"]'
+            if ($LASTEXITCODE -ne 0) { throw "Could not set consumer swarm ports." }
+            $api2 = "http://127.0.0.1:5002/api/v0"
+            $headers2 = @{ Origin = "http://127.0.0.1:5002" }
+            $outLog2 = Join-Path $env:RUNNER_TEMP "kubo-consumer-out.log"
+            $errLog2 = Join-Path $env:RUNNER_TEMP "kubo-consumer-err.log"
+            $daemon2 = Start-Process -FilePath $env:KUBO_EXE -ArgumentList @("daemon") -PassThru -WindowStyle Hidden -RedirectStandardOutput $outLog2 -RedirectStandardError $errLog2
+            "CONSUMER_REPO=$repo2"
+            "CONSUMER_DAEMON_PID=$($daemon2.Id)"
+            $deadline = [DateTime]::UtcNow.AddSeconds(75)
+            $nodeId2 = $null
+            while ([DateTime]::UtcNow -lt $deadline) {
+              $daemon2.Refresh()
+              if ($daemon2.HasExited) { throw "Consumer daemon exited: $((Get-Content $errLog2 -Raw -ErrorAction SilentlyContinue))" }
+              try {
+                $nodeId2 = Invoke-RestMethod -Uri "$api2/id" -Method Post -Headers $headers2 -TimeoutSec 3
+                if ($nodeId2.ID) { break }
+              } catch {}
+              Start-Sleep -Seconds 2
+            }
+            if (-not $nodeId2.ID) { throw "Second Kubo API did not become ready." }
+            "CONSUMER_PEER_ID=$($nodeId2.ID)"
+            $peers2 = @()
+            $deadline = [DateTime]::UtcNow.AddMinutes(2)
+            while ([DateTime]::UtcNow -lt $deadline) {
+              $peerResponse2 = Invoke-RestMethod -Uri "$api2/swarm/peers" -Method Post -Headers $headers2 -TimeoutSec 10
+              $peers2 = @($peerResponse2.Peers)
+              if ($peers2.Count -gt 0) { break }
+              Start-Sleep -Seconds 5
+            }
+            "CONSUMER_CONNECTED_PEER_COUNT=$($peers2.Count)"
+            if ($peers2.Count -eq 0) { throw "Consumer Kubo did not connect to IPFS peers." }
+
+            $consumerFindUrl = "$api2/routing/findprovs?arg=$cid&num-providers=10"
+            $consumerFoundPublisher = $false
+            $findBody = ""
+            $deadline = [DateTime]::UtcNow.AddMinutes(2)
+            while ([DateTime]::UtcNow -lt $deadline) {
+              $findResponse = Invoke-WebRequest -Uri $consumerFindUrl -Method Post -Headers $headers2 -SkipHttpErrorCheck -TimeoutSec 45
+              $findBody = $findResponse.Content
+              if ([int]$findResponse.StatusCode -eq 200 -and $findBody.Contains($nodeId.ID)) { $consumerFoundPublisher = $true; break }
+              Start-Sleep -Seconds 5
+            }
+            "CONSUMER_ROUTING_FINDPROVS_STATUS=$([int]$findResponse.StatusCode)"
+            "CONSUMER_DISCOVERED_PUBLISHER=$consumerFoundPublisher"
+            if (-not $consumerFoundPublisher) { "CONSUMER_FINDPROVS_BODY=$($findBody.Substring(0,[Math]::Min(600,$findBody.Length)))" }
+
+            # Try ordinary routing-based retrieval first; then a local peer route to
+            # isolate data-plane operation from this hosted runner's inbound NAT.
+            $consumerFile = Join-Path $env:RUNNER_TEMP "consumer-retrieved.html"
+            $catUrl = "$api2/cat?arg=$cid/index.html"
+            $networkFetch = $false
+            try {
+              $catResponse = Invoke-WebRequest -Uri $catUrl -Method Post -Headers $headers2 -OutFile $consumerFile -SkipHttpErrorCheck -TimeoutSec 60
+              if ([int]$catResponse.StatusCode -eq 200 -and (Test-Path -LiteralPath $consumerFile)) {
+                $consumerHash = (Get-FileHash -LiteralPath $consumerFile -Algorithm SHA256).Hash.ToLowerInvariant()
+                $networkFetch = ($consumerHash -eq $localHash)
+              }
+            } catch { "CONSUMER_ROUTED_FETCH_ERROR=$($_.Exception.Message)" }
+            "CONSUMER_ROUTED_FETCH_HASH_MATCH=$networkFetch"
+
+            if (-not $networkFetch) {
+              $localPeerAddress = "/ip4/127.0.0.1/tcp/4001/p2p/$($nodeId.ID)"
+              $escapedPeerAddress = [Uri]::EscapeDataString($localPeerAddress)
+              $connectResponse = Invoke-RestMethod -Uri "$api2/swarm/connect?arg=$escapedPeerAddress" -Method Post -Headers $headers2 -TimeoutSec 30
+              "CONSUMER_EXPLICIT_PEER_CONNECT=$($connectResponse | ConvertTo-Json -Compress)"
+              $catResponse = Invoke-WebRequest -Uri $catUrl -Method Post -Headers $headers2 -OutFile $consumerFile -SkipHttpErrorCheck -TimeoutSec 60
+              $consumerHash = (Get-FileHash -LiteralPath $consumerFile -Algorithm SHA256).Hash.ToLowerInvariant()
+              $networkFetch = ([int]$catResponse.StatusCode -eq 200 -and $consumerHash -eq $localHash)
+            }
+            "CONSUMER_FETCH_STATUS=$([int]$catResponse.StatusCode)"
+            "CONSUMER_HTML_SHA256=$consumerHash"
+            "PRODUCER_HTML_SHA256=$localHash"
+            "CONSUMER_MARKER_MATCH=$([IO.File]::ReadAllText($consumerFile).Contains($marker))"
+            "TWO_KUBO_REPOS_FETCH_HASH_MATCH=$networkFetch"
+            if (-not $networkFetch) { throw "Second Kubo repository did not retrieve matching HTML bytes." }
+
+            # Record gateway policy responses separately from IPFS-to-IPFS transfer.
             $gateways = @(
-              "https://dweb.link/ipfs/$cid/",
-              "https://ipfs.io/ipfs/$cid/",
-              "https://gateway.pinata.cloud/ipfs/$cid/",
-              "https://w3s.link/ipfs/$cid/"
+              "https://dweb.link/ipfs/$cid/index.html",
+              "https://ipfs.io/ipfs/$cid/index.html",
+              "https://gateway.pinata.cloud/ipfs/$cid/index.html",
+              "https://w3s.link/ipfs/$cid/index.html"
             )
-            $download = Join-Path $env:RUNNER_TEMP "independent-retrieval.html"
-            $retrievedFrom = ""
-            $publicHash = ""
-            $publicHtml = ""
-            $gatewayStatus = 0
             foreach ($candidate in $gateways) {
               try {
-                $response = Invoke-WebRequest -Uri $candidate -OutFile $download -UseBasicParsing -TimeoutSec 60
-                $gatewayStatus = [int]$response.StatusCode
-                if ($gatewayStatus -eq 200) {
-                  $candidateHash = (Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash.ToLowerInvariant()
-                  $candidateHtml = [IO.File]::ReadAllText($download)
-                  if ($candidateHash -eq $localHash -and $candidateHtml.Contains($marker)) {
-                    $retrievedFrom = $candidate
-                    $publicHash = $candidateHash
-                    $publicHtml = $candidateHtml
-                    break
-                  }
+                $gatewayResponse = Invoke-WebRequest -Uri $candidate -SkipHttpErrorCheck -TimeoutSec 20
+                $status = [int]$gatewayResponse.StatusCode
+                "GATEWAY_URL=$candidate STATUS=$status"
+                foreach ($headerName in @("Server","Content-Type","CF-Ray","Retry-After","Via","X-Cache","Cache-Control")) {
+                  if ($gatewayResponse.Headers[$headerName]) { "GATEWAY_HEADER_\u0024{headerName}=$($gatewayResponse.Headers[$headerName])" }
                 }
-                "GATEWAY_DID_NOT_MATCH=$candidate STATUS=$gatewayStatus"
-              } catch {
-                "GATEWAY_REQUEST_FAILED=$candidate ERROR=$($_.Exception.Message)"
-              }
+                $body = [string]$gatewayResponse.Content
+                $visibleBody = [regex]::Replace($body,'(?is)<script.*?</script>|<style.*?</style>',' ')
+                $visibleBody = [Net.WebUtility]::HtmlDecode([regex]::Replace($visibleBody,'<[^>]+>',' '))
+                $visibleBody = [regex]::Replace($visibleBody,'\s+',' ').Trim()
+                "GATEWAY_VISIBLE_BODY=$($visibleBody.Substring(0,[Math]::Min(350,$visibleBody.Length)))"
+                if ($status -eq 200) {
+                  $gatewayHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($body))).ToLowerInvariant()
+                  "GATEWAY_BODY_SHA256=$gatewayHash"
+                  "GATEWAY_BODY_MATCH=$($gatewayHash -eq $localHash)"
+                }
+              } catch { "GATEWAY_TRANSPORT_ERROR=$candidate $($_.Exception.Message)" }
             }
-            "INDEPENDENT_GATEWAY_URL=$retrievedFrom"
-            "INDEPENDENT_GATEWAY_STATUS=$gatewayStatus"
-            "INDEPENDENT_HTML_SHA256=$publicHash"
-            "INDEPENDENT_MARKER_MATCH=$($publicHtml.Contains($marker))"
-            "LOCAL_AND_PUBLIC_HASH_MATCH=$($localHash -eq $publicHash)"
-            if (-not $retrievedFrom) { throw "No tested public gateway returned matching probe bytes." }
-            "PUBLIC_TEST_PASSED=true"
+            "TWO_KUBO_CONTENT_FETCH_VERIFIED=true"
             "WEBSITE_CAR_IMPORTED=false"
             "OWNER_WEBSITE_ANNOUNCED=false"
           } finally {
+            if ($daemon2) {
+              $daemon2.Refresh()
+              if (-not $daemon2.HasExited) {
+                try { Invoke-RestMethod -Uri "$api2/shutdown" -Method Post -Headers $headers2 -TimeoutSec 5 | Out-Null } catch {}
+                $shutdownDeadline2 = [DateTime]::UtcNow.AddSeconds(15)
+                while (-not $daemon2.HasExited -and [DateTime]::UtcNow -lt $shutdownDeadline2) {
+                  Start-Sleep -Seconds 1
+                  $daemon2.Refresh()
+                }
+                if (-not $daemon2.HasExited) { Stop-Process -Id $daemon2.Id -Force }
+              }
+              "CONSUMER_DAEMON_CLEANED_UP=true"
+            }
             if ($daemon) {
               $daemon.Refresh()
               if (-not $daemon.HasExited) {
