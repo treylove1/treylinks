@@ -118,10 +118,10 @@ jobs:
             if ($peers.Count -eq 0) { throw "Kubo daemon/API ran, but no peers connected." }
             $peers | Select-Object -First 5 | ForEach-Object { $_.Addr }
 
-            $probeRoot = Join-Path $env:RUNNER_TEMP ("yen-ipfs-probe-" + [Guid]::NewGuid().ToString("N"))
+            $probeRoot = Join-Path $env:RUNNER_TEMP "yen-ipfs-probe"
             New-Item -ItemType Directory -Path $probeRoot | Out-Null
             $probeFile = Join-Path $probeRoot "index.html"
-            $marker = "YEN IPFS Windows connectivity probe " + [Guid]::NewGuid().ToString("N")
+            $marker = "YEN public IPFS browser retrieval fixture version 1"
             $html = '<!doctype html><html><head><meta charset="utf-8"><title>IPFS probe</title></head><body><p>' + $marker + '</p></body></html>'
             [IO.File]::WriteAllText($probeFile, $html, [Text.UTF8Encoding]::new($false))
             $localHash = (Get-FileHash -LiteralPath $probeFile -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -255,7 +255,8 @@ jobs:
               "https://dweb.link/ipfs/$cid/index.html",
               "https://ipfs.io/ipfs/$cid/index.html",
               "https://gateway.pinata.cloud/ipfs/$cid/index.html",
-              "https://w3s.link/ipfs/$cid/index.html"
+              "https://w3s.link/ipfs/$cid/index.html",
+              "https://$cid.ipfs.inbrowser.link/index.html"
             )
             foreach ($candidate in $gateways) {
               try {
@@ -263,7 +264,7 @@ jobs:
                 $status = [int]$gatewayResponse.StatusCode
                 "GATEWAY_URL=$candidate STATUS=$status"
                 foreach ($headerName in @("Server","Content-Type","CF-Ray","Retry-After","Via","X-Cache","Cache-Control")) {
-                  if ($gatewayResponse.Headers[$headerName]) { "GATEWAY_HEADER_\u0024{headerName}=$($gatewayResponse.Headers[$headerName])" }
+                  if ($gatewayResponse.Headers[$headerName]) { "GATEWAY_HEADER_$($headerName)=$($gatewayResponse.Headers[$headerName])" }
                 }
                 $body = [string]$gatewayResponse.Content
                 $visibleBody = [regex]::Replace($body,'(?is)<script.*?</script>|<style.*?</style>',' ')
