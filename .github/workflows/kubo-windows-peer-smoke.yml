@@ -160,6 +160,8 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Consumer Kubo init failed." }
             & $env:KUBO_EXE config Addresses.API /ip4/127.0.0.1/tcp/5002
             if ($LASTEXITCODE -ne 0) { throw "Could not set consumer API port." }
+            & $env:KUBO_EXE config Addresses.Gateway /ip4/127.0.0.1/tcp/8081
+            if ($LASTEXITCODE -ne 0) { throw "Could not set consumer gateway port." }
             & $env:KUBO_EXE config --json Addresses.Swarm '["/ip4/0.0.0.0/tcp/4002","/ip4/0.0.0.0/udp/4002/quic-v1"]'
             if ($LASTEXITCODE -ne 0) { throw "Could not set consumer swarm ports." }
             $api2 = "http://127.0.0.1:5002/api/v0"
