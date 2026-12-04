@@ -151,17 +151,42 @@ jobs:
             "PUBLIC_PROVIDER_CONTAINS_THIS_NODE=$providerFound"
             if (-not $providerFound) { throw "Delegated public routing did not return this Windows runner peer ID." }
 
-            $publicUrl = "https://dweb.link/ipfs/$cid/"
+            $gateways = @(
+              "https://dweb.link/ipfs/$cid/",
+              "https://ipfs.io/ipfs/$cid/",
+              "https://gateway.pinata.cloud/ipfs/$cid/",
+              "https://w3s.link/ipfs/$cid/"
+            )
             $download = Join-Path $env:RUNNER_TEMP "independent-retrieval.html"
-            Invoke-WebRequest -Uri $publicUrl -OutFile $download -UseBasicParsing -TimeoutSec 90
-            $publicHash = (Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash.ToLowerInvariant()
-            $publicHtml = [IO.File]::ReadAllText($download)
-            "INDEPENDENT_GATEWAY_URL=$publicUrl"
-            "INDEPENDENT_GATEWAY_STATUS=200"
+            $retrievedFrom = ""
+            $publicHash = ""
+            $publicHtml = ""
+            $gatewayStatus = 0
+            foreach ($candidate in $gateways) {
+              try {
+                $response = Invoke-WebRequest -Uri $candidate -OutFile $download -UseBasicParsing -TimeoutSec 60
+                $gatewayStatus = [int]$response.StatusCode
+                if ($gatewayStatus -eq 200) {
+                  $candidateHash = (Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash.ToLowerInvariant()
+                  $candidateHtml = [IO.File]::ReadAllText($download)
+                  if ($candidateHash -eq $localHash -and $candidateHtml.Contains($marker)) {
+                    $retrievedFrom = $candidate
+                    $publicHash = $candidateHash
+                    $publicHtml = $candidateHtml
+                    break
+                  }
+                }
+                "GATEWAY_DID_NOT_MATCH=$candidate STATUS=$gatewayStatus"
+              } catch {
+                "GATEWAY_REQUEST_FAILED=$candidate ERROR=$($_.Exception.Message)"
+              }
+            }
+            "INDEPENDENT_GATEWAY_URL=$retrievedFrom"
+            "INDEPENDENT_GATEWAY_STATUS=$gatewayStatus"
             "INDEPENDENT_HTML_SHA256=$publicHash"
             "INDEPENDENT_MARKER_MATCH=$($publicHtml.Contains($marker))"
             "LOCAL_AND_PUBLIC_HASH_MATCH=$($localHash -eq $publicHash)"
-            if ($localHash -ne $publicHash -or -not $publicHtml.Contains($marker)) { throw "Independent retrieval content did not match local probe bytes." }
+            if (-not $retrievedFrom) { throw "No tested public gateway returned matching probe bytes." }
             "PUBLIC_TEST_PASSED=true"
             "WEBSITE_CAR_IMPORTED=false"
             "OWNER_WEBSITE_ANNOUNCED=false"
