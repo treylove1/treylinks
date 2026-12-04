@@ -45,67 +45,98 @@ jobs:
           $env:IPFS_PATH = $repoPath
           & $env:KUBO_EXE init --profile=server --empty-repo
           if ($LASTEXITCODE -ne 0) { throw "Kubo init failed" }
+          "REPO_PATH=$env:IPFS_PATH"
+          & $env:KUBO_EXE config show | ConvertFrom-Json | Select-Object -ExpandProperty Addresses | ConvertTo-Json -Compress
           & $env:KUBO_EXE bootstrap list
 
-      - name: Start daemon and verify outbound peer connectivity
+      - name: Capture daemon startup diagnostics and test peer connectivity
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $api = "http://127.0.0.1:5001/api/v0"
           $outLog = Join-Path $env:RUNNER_TEMP "kubo-daemon-out.log"
           $errLog = Join-Path $env:RUNNER_TEMP "kubo-daemon-err.log"
-          $daemon = Start-Process -FilePath $env:KUBO_EXE -ArgumentList @("daemon") -PassThru -WindowStyle Hidden -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+          $repoLog = Join-Path $env:IPFS_PATH "logs\events.log"
+          $daemon = $null
+          $failure = $null
           try {
-            $deadline = [DateTime]::UtcNow.AddMinutes(2)
+            "EXPECTED_EXE=$env:KUBO_EXE"
+            "EXE_EXISTS=$(Test-Path -LiteralPath $env:KUBO_EXE -PathType Leaf)"
+            "IPFS_PATH=$env:IPFS_PATH"
+            "REPO_CONFIG_EXISTS=$(Test-Path -LiteralPath (Join-Path $env:IPFS_PATH 'config') -PathType Leaf)"
+            "REPO_LOG_EXISTS=$(Test-Path -LiteralPath $repoLog -PathType Leaf)"
+            "API_EXPECTED=$api"
+            "PORT_5001_BEFORE:"
+            Get-NetTCPConnection -State Listen -LocalPort 5001 -ErrorAction SilentlyContinue | Format-Table -AutoSize | Out-String
+            $daemon = Start-Process -FilePath $env:KUBO_EXE -ArgumentList @("daemon") -PassThru -WindowStyle Hidden -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+            "DAEMON_PID=$($daemon.Id)"
+            "DAEMON_START_UTC=$([DateTime]::UtcNow.ToString('o'))"
+            $deadline = [DateTime]::UtcNow.AddSeconds(75)
             $nodeId = $null
+            $lastApiError = ""
             while ([DateTime]::UtcNow -lt $deadline) {
               $daemon.Refresh()
-              if ($daemon.HasExited) { throw "Kubo daemon exited early. $((Get-Content $errLog -Raw -ErrorAction SilentlyContinue))" }
+              if ($daemon.HasExited) {
+                $failure = "Daemon exited early: exit=$($daemon.ExitCode)"
+                break
+              }
               try {
                 $nodeId = Invoke-RestMethod -Uri "$api/id" -Method Post -TimeoutSec 3
                 if ($nodeId.ID) { break }
-              } catch {}
+              } catch { $lastApiError = $_.Exception.Message }
               Start-Sleep -Seconds 2
             }
-            if (-not $nodeId.ID) { throw "Kubo API did not become ready" }
+            $daemon.Refresh()
+            "DAEMON_HAS_EXITED=$($daemon.HasExited)"
+            if ($daemon.HasExited) { "DAEMON_EXIT_CODE=$($daemon.ExitCode)" }
+            "LAST_API_ERROR=$lastApiError"
+            "PORT_5001_AFTER:"
+            Get-NetTCPConnection -State Listen -LocalPort 5001 -ErrorAction SilentlyContinue | Format-Table -AutoSize | Out-String
+            if (-not $nodeId.ID) {
+              "DAEMON_STDOUT_BEGIN"; Get-Content $outLog -Raw -ErrorAction SilentlyContinue; "DAEMON_STDOUT_END"
+              "DAEMON_STDERR_BEGIN"; Get-Content $errLog -Raw -ErrorAction SilentlyContinue; "DAEMON_STDERR_END"
+              "DAEMON_PROCESS:"
+              if ($daemon -and -not $daemon.HasExited) {
+                Get-CimInstance Win32_Process -Filter "ProcessId=$($daemon.Id)" | Select-Object ProcessId,ExecutablePath,CommandLine | Format-List | Out-String
+              }
+              "REPO_EVENT_LOG_TAIL:"
+              Get-Content $repoLog -Tail 100 -ErrorAction SilentlyContinue
+              throw "Kubo local API failed to become ready; captured startup diagnostics above."
+            }
 
+            "KUBO_VERSION=$env:KUBO_VERSION"
+            "WINDOWS_RUNNER=$env:ImageOS / $env:ImageVersion"
+            "PEER_ID=$($nodeId.ID)"
             $deadline = [DateTime]::UtcNow.AddMinutes(4)
             $peers = @()
             while ([DateTime]::UtcNow -lt $deadline) {
               $daemon.Refresh()
-              if ($daemon.HasExited) { throw "Kubo daemon exited while waiting for peers. $((Get-Content $errLog -Raw -ErrorAction SilentlyContinue))" }
-              try {
-                $peerResponse = Invoke-RestMethod -Uri "$api/swarm/peers" -Method Post -TimeoutSec 10
-                $peers = @($peerResponse.Peers)
-              } catch {
-                throw "Kubo swarm peers API failed: $($_.Exception.Message)"
-              }
+              if ($daemon.HasExited) { throw "Daemon exited while waiting for peers: exit=$($daemon.ExitCode)" }
+              $peerResponse = Invoke-RestMethod -Uri "$api/swarm/peers" -Method Post -TimeoutSec 10
+              $peers = @($peerResponse.Peers)
               if ($peers.Count -gt 0) { break }
               Start-Sleep -Seconds 8
             }
-
-            $peerCount = $peers.Count
-            "KUBO_VERSION=$env:KUBO_VERSION"
-            "WINDOWS_RUNNER=$env:ImageOS / $env:ImageVersion"
-            "PEER_ID=$($nodeId.ID)"
-            "CONNECTED_PEER_COUNT=$peerCount"
+            "CONNECTED_PEER_COUNT=$($peers.Count)"
             "CONTENT_IMPORTED=false"
             "CONTENT_ANNOUNCED=false"
-            if ($peerCount -eq 0) {
-              Get-Content $outLog -ErrorAction SilentlyContinue
-              Get-Content $errLog -ErrorAction SilentlyContinue
-              throw "Kubo ran on Windows, but no public peers connected within four minutes"
-            }
+            if ($peers.Count -eq 0) { throw "Kubo daemon/API ran, but no peers connected within four minutes" }
             $peers | Select-Object -First 5 | ForEach-Object { $_.Addr }
-          }
-          finally {
-            if (-not $daemon.HasExited) {
-              try { Invoke-RestMethod -Uri "$api/shutdown" -Method Post -TimeoutSec 5 | Out-Null } catch {}
-              $shutdownDeadline = [DateTime]::UtcNow.AddSeconds(15)
-              while (-not $daemon.HasExited -and [DateTime]::UtcNow -lt $shutdownDeadline) {
-                Start-Sleep -Seconds 1
-                $daemon.Refresh()
+          } catch {
+            $failure = $_.Exception.Message
+            throw
+          } finally {
+            if ($daemon) {
+              $daemon.Refresh()
+              if (-not $daemon.HasExited) {
+                try { Invoke-RestMethod -Uri "$api/shutdown" -Method Post -TimeoutSec 5 | Out-Null } catch {}
+                $shutdownDeadline = [DateTime]::UtcNow.AddSeconds(15)
+                while (-not $daemon.HasExited -and [DateTime]::UtcNow -lt $shutdownDeadline) {
+                  Start-Sleep -Seconds 1
+                  $daemon.Refresh()
+                }
+                if (-not $daemon.HasExited) { Stop-Process -Id $daemon.Id -Force }
               }
-              if (-not $daemon.HasExited) { Stop-Process -Id $daemon.Id -Force }
+              "DAEMON_CLEANED_UP=true"
             }
           }
